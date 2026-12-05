@@ -29,6 +29,8 @@ type fakeHost struct {
 	scenes   []string
 	marks    []string
 	slow     time.Duration // StoreDerived takes this long (a database write)
+	cmdSlow  time.Duration // RunCommand takes this long (a write to a PLC)
+	cmdBegun int           // commands that began
 }
 
 func (h *fakeHost) CameraMark(_ context.Context, _, cam, label string, seconds int) (int64, error) {
@@ -55,6 +57,11 @@ func (h *fakeHost) StoreDerived(_ context.Context, _, _, _ string, v float64, _ 
 	return nil
 }
 func (h *fakeHost) RunCommand(_ context.Context, _, dev, method string, args json.RawMessage, flowID, issuer, reason string) (string, string, string, error) {
+	h.mu.Lock()
+	h.cmdBegun++
+	d := h.cmdSlow
+	h.mu.Unlock()
+	time.Sleep(d)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.commands = append(h.commands, dev+" "+method+" "+string(args)+" | "+issuer+" | "+reason)
@@ -569,5 +576,37 @@ func TestCameraEventAndMark(t *testing.T) {
 	waitFor(t, "marks", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return len(h.marks) == 2 })
 	if h.marks[0] != srcA+" | Gate motion | 45" {
 		t.Fatalf("marks %v", h.marks)
+	}
+}
+
+// Stopping a flow returns only when its action workers ended: a write to a device that is being sent is finished and
+// recorded first, jobs still waiting are not run — so an old and a new version never write side by side (audit,
+// phase 13).
+func TestStopWaitsForActionWorkers(t *testing.T) {
+	js := `{"nodes":[{"id":"t","type":"ds_value","x":0,"y":0,"settings":{"datastream":"` + dsA + `"}},
+	 {"id":"c","type":"command","x":100,"y":0,"settings":{"device":"` + devA + `","key":"x","value":"value"}}],
+	 "wires":[{"from":"t","port":0,"to":"c"}]}`
+	e, f, h, cancel := testEngine(t, js)
+	defer cancel()
+	h.mu.Lock()
+	h.cmdSlow = 400 * time.Millisecond
+	h.mu.Unlock()
+	for i := 1; i <= 4; i++ {
+		publish(e, float64(i))
+	}
+	waitFor(t, "the first command begins", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.cmdBegun == 1 })
+	f.stopWait()
+	h.mu.Lock()
+	begun, done := h.cmdBegun, len(h.commands)
+	h.mu.Unlock()
+	if begun != 1 || done != 1 {
+		t.Fatalf("after the stop: %d commands begun, %d finished; want the one in flight finished and no other begun", begun, done)
+	}
+	time.Sleep(600 * time.Millisecond)
+	h.mu.Lock()
+	begun = h.cmdBegun
+	h.mu.Unlock()
+	if begun != 1 {
+		t.Fatalf("%d commands begun after the flow stopped", begun)
 	}
 }

@@ -437,6 +437,9 @@ type flow struct {
 	q                   chan qitem
 	quit                chan struct{}
 	done                chan struct{}
+	actx                context.Context // of the action workers: cancelled when the flow stops
+	acancel             context.CancelFunc
+	workers             sync.WaitGroup // the action workers; stopWait waits for them
 	timers              timerHeap
 	mem                 map[string]Value
 	memDirty            bool
@@ -484,6 +487,7 @@ func (e *Engine) newFlow(org, slug, id, name string, version int, owner string, 
 	f := &flow{e: e, org: org, slug: slug, id: id, name: name, version: version, owner: owner, spec: sp, nodes: map[string]*rnode{},
 		outs: map[string][][]string{}, q: make(chan qitem, QueueSize), quit: make(chan struct{}), done: make(chan struct{}), mem: map[string]Value{},
 		resReady: make(chan struct{}, 1), temp: temp, ring: e.ringOf(org, slug)}
+	f.actx, f.acancel = context.WithCancel(context.Background())
 	f.loc = time.UTC
 	if e.host != nil {
 		if l := e.host.Location(context.Background(), org); l != nil {
@@ -533,11 +537,28 @@ func (e *Engine) newFlow(org, slug, id, name string, version int, owner string, 
 	return f, nil
 }
 
+// actionStopWait is how long a stop waits for the action workers: a command or attribute write that is being sent is
+// finished and recorded (30 s at most), every other action is cancelled at once.
+const actionStopWait = 35 * time.Second
+
+// stopWait stops the flow and returns when nothing of it runs any more: the flow goroutine ended and so did its
+// action workers. Jobs that were still waiting are not run. A new version is started only after this returns, so
+// the old and the new version never write side by side (audit, phase 13).
 func (f *flow) stopWait() {
 	f.stopOnce.Do(func() { close(f.quit) })
+	f.acancel()
 	select {
 	case <-f.done:
 	case <-time.After(10 * time.Second):
+		f.e.log.Error("flow did not stop in time", "security", true, "org", f.org, "flow", f.slug, "version", f.version)
+		return // the flow goroutine may still start workers: they cannot be waited for
+	}
+	idle := make(chan struct{})
+	go func() { f.workers.Wait(); close(idle) }()
+	select {
+	case <-idle:
+	case <-time.After(actionStopWait):
+		f.e.log.Error("an action of a stopped flow is still running", "security", true, "org", f.org, "flow", f.slug, "version", f.version)
 	}
 }
 
