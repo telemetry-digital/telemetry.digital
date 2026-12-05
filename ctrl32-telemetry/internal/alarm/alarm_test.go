@@ -89,3 +89,32 @@ func TestDelayHeld(t *testing.T) {
 		t.Error("worse severity")
 	}
 }
+
+// A delay that ran out raises nothing when a newer value removed it or began another one meanwhile (audit, phase 13):
+// raiseDue holds a copy taken before, and it must not be decided again. The engine has no database here, so any
+// attempt to raise would panic.
+func TestStalePendingRaisesNothing(t *testing.T) {
+	e := &Engine{wait: map[string]*pending{}}
+	r := rule{ID: "r1", Type: "door_open", Delay: time.Second}
+	old := &pending{since: time.Now().Add(-time.Minute), r: r, sev: "warning"}
+	// the value that ended the condition removed the delay
+	if err := e.raisePending(nil, old, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.wait) != 0 {
+		t.Fatal("a delay was begun for a condition that is over")
+	}
+	// the condition ended and began again: another delay waits, the old one is void and the new one is kept
+	fresh := &pending{since: time.Now(), r: r, sev: "warning"}
+	e.wait["r1"] = fresh
+	if err := e.raisePending(nil, old, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if e.wait["r1"] != fresh {
+		t.Fatal("the new delay was lost")
+	}
+	// the very same delay, not run out yet (the clock went back): kept
+	if err := e.raisePending(nil, fresh, time.Now()); err != nil || e.wait["r1"] != fresh {
+		t.Fatal("a delay that has not run out was taken")
+	}
+}

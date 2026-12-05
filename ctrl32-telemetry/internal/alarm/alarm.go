@@ -523,23 +523,41 @@ func (e *Engine) raiseDue(ctx context.Context, now time.Time) {
 	}
 	e.mu.Unlock()
 	for _, p := range due {
-		// a rule that was changed or disabled in the meantime raises nothing
-		var current bool
-		if err := e.pool.QueryRow(ctx, `SELECT valid_to IS NULL AND enabled FROM core.alarm_rule WHERE id = $1::uuid`, p.r.ID).Scan(&current); err != nil || !current {
-			e.forget(ctx, p.r.ID, p)
-			continue
-		}
-		o := p.obs
-		if p.r.Type == "comm_loss" {
-			o.MeasuredAt = now.UTC()
-		}
-		// decide again at the delay's end: the condition still holds (no newer value cancelled it)
-		o2 := o
-		o2.MeasuredAt = maxTime(o.MeasuredAt, p.since.Add(p.r.Delay))
-		if err := e.decide(ctx, o2, p.r, p.sev, p.v, false); err != nil {
+		if err := e.raisePending(ctx, p, now); err != nil {
 			e.log.Error("delayed alarm failed", "rule", p.r.ID, "err", err)
 		}
 	}
+}
+
+// raisePending raises the alarm of a delay that ran out. It takes the delay out of the waiting set under the lock of
+// its rule, and only when it is still the very same delay: a value that ended the condition meanwhile removed it (or
+// began a new one), and then nothing is raised (audit, phase 13 — the copy taken by raiseDue used to be decided again
+// and began a delay of its own for a condition that was over).
+func (e *Engine) raisePending(ctx context.Context, p *pending, now time.Time) error {
+	l := e.lock(p.r.ID)
+	l.Lock()
+	defer l.Unlock()
+	e.mu.Lock()
+	if e.wait[p.r.ID] != p || !held(p.since, now, p.r.Delay) {
+		e.mu.Unlock()
+		return nil
+	}
+	delete(e.wait, p.r.ID)
+	o, r, sev, v, since := p.obs, p.r, p.sev, p.v, p.since
+	e.mu.Unlock()
+	if _, err := e.pool.Exec(ctx, `DELETE FROM core.alarm_pending WHERE rule_id = $1::uuid`, r.ID); err != nil && ctx.Err() == nil {
+		e.log.Error("pending alarm not removed", "rule", r.ID, "err", err)
+	}
+	// a rule that was changed or disabled in the meantime raises nothing
+	var current bool
+	if err := e.pool.QueryRow(ctx, `SELECT valid_to IS NULL AND enabled FROM core.alarm_rule WHERE id = $1::uuid`, r.ID).Scan(&current); err != nil || !current {
+		return nil
+	}
+	if r.Type == "comm_loss" {
+		o.MeasuredAt = now.UTC()
+	}
+	o.MeasuredAt = maxTime(o.MeasuredAt, since.Add(r.Delay))
+	return e.raise(ctx, o, r, sev, v)
 }
 
 func maxTime(a, b time.Time) time.Time {

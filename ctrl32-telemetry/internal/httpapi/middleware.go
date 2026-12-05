@@ -178,7 +178,11 @@ func (s *Server) audit(r *http.Request, action, entityType, entityID string, old
 	if si := spotFrom(r.Context()); si != nil {
 		e.Reason += " (second person on the spot, at the station of " + si.Requester + ")"
 	}
-	if _, _, err := audit.Append(r.Context(), s.pool, e); err != nil {
+	// What was done is recorded even when the client has hung up meanwhile (a long export whose download ended
+	// before the entry was written used to lose it: "context canceled").
+	actx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	defer cancel()
+	if _, _, err := audit.Append(actx, s.pool, e); err != nil {
 		s.log.Error("audit append failed", "security", true, "action", action, "err", err)
 	}
 	s.opFromAudit(r, action, entityType, entityID, new, reason)

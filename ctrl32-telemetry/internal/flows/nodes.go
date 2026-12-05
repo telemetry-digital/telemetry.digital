@@ -528,6 +528,9 @@ func (f *flow) process(n *rnode, m *Message, dry bool) {
 		}
 		reason := f.origin(n, m)
 		f.act(n, m, func(ctx context.Context) (map[string]Value, error) {
+			// once begun, a write to a device is finished and recorded even when the flow stops; the stop waits for it
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
 			id, status, errText, err := f.e.host.RunCommand(ctx, f.org, dev, method, args, f.id, "flow:"+f.name, reason)
 			if err != nil {
 				return nil, err
@@ -550,6 +553,8 @@ func (f *flow) process(n *rnode, m *Message, dry bool) {
 		}
 		reason := f.origin(n, m)
 		f.act(n, m, func(ctx context.Context) (map[string]Value, error) {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
 			return nil, f.e.host.SetAttribute(ctx, f.org, dev, key, v, "flow:"+f.name, reason)
 		}, fmt.Sprintf("attribute %s = %s", key, Str(v)))
 	case "mqtt_out":
@@ -869,10 +874,17 @@ func (f *flow) inWindow(from, to string, days any) bool {
 func (f *flow) act(n *rnode, m *Message, do func(ctx context.Context) (map[string]Value, error), desc string) {
 	if n.work == nil {
 		n.work = make(chan func(), 64)
+		f.workers.Add(1)
 		go func() {
+			defer f.workers.Done()
 			for {
 				select {
 				case job := <-n.work:
+					select {
+					case <-f.quit:
+						return // the flow stopped: a job that was waiting is not run
+					default:
+					}
 					job()
 				case <-f.quit:
 					return
@@ -881,7 +893,7 @@ func (f *flow) act(n *rnode, m *Message, do func(ctx context.Context) (map[strin
 		}()
 	}
 	job := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(f.actx, 30*time.Second)
 		defer cancel()
 		res, err := do(ctx)
 		// the result never goes through the bounded message queue: it must not be dropped, and the worker must never

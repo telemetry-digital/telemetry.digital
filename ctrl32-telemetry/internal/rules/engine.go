@@ -93,12 +93,75 @@ type Engine struct {
 	keys     map[string]string
 	loadedAt time.Time
 	sem      chan struct{}
+	runs     map[string]map[*run]struct{} // background action runs by rule: cancelled when the rule is retired or changed
+}
+
+// run is one background run of a rule's actions (notify, webhook, command).
+type run struct {
+	version int
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+// retireWait is how long retiring a rule waits for a command of the rule that is already on its way to the device.
+const retireWait = 20 * time.Second
+
+// cancelRuns cancels the background runs of a rule (keep > 0: only those of other versions) and returns them.
+// Callers hold no lock.
+func (e *Engine) cancelRuns(ruleID string, keep int) []*run {
+	e.mu.Lock()
+	var list []*run
+	for x := range e.runs[ruleID] {
+		if keep == 0 || x.version != keep {
+			list = append(list, x)
+		}
+	}
+	e.mu.Unlock()
+	for _, x := range list {
+		x.cancel()
+	}
+	return list
+}
+
+// waitRuns waits until the runs ended: an action that is waiting never starts, a command that was already being sent
+// is finished and recorded first.
+func (e *Engine) waitRuns(list []*run, ruleID string) {
+	t := time.NewTimer(retireWait)
+	defer t.Stop()
+	for _, x := range list {
+		select {
+		case <-x.done:
+		case <-t.C:
+			e.log.Error("a command of a retired rule is still being sent", "security", true, "rule", ruleID)
+			return
+		}
+	}
+}
+
+// stale tells why the actions of a rule must not run any more ("" = they may): the run was cancelled, the engine no
+// longer holds this version of the rule, or — for another server process that retired it — the database says so.
+func (e *Engine) stale(ctx context.Context, r *rule) string {
+	const why = "not run: the rule was disabled, changed or revoked meanwhile"
+	if ctx.Err() != nil {
+		return why
+	}
+	e.mu.Lock()
+	cur := e.rules[r.ID]
+	e.mu.Unlock()
+	if cur == nil || cur.Version != r.Version {
+		return why
+	}
+	var ok bool
+	if err := e.pool.QueryRow(ctx, `SELECT enabled AND status = 'active' AND revoked_at IS NULL AND version = $2 FROM core.rule WHERE id = $1::uuid`, r.ID, r.Version).Scan(&ok); err != nil || !ok {
+		return why
+	}
+	return ""
 }
 
 // New creates the engine.
 func New(pool *pgxpool.Pool, notif *notify.Notifier, esc *escalate.Engine, hub *live.Hub, log *slog.Logger) *Engine {
 	return &Engine{pool: pool, notif: notif, esc: esc, live: hub, log: log.With("component", "rules"), Tick: 5 * time.Second,
-		rules: map[string]*rule{}, byDS: map[string][]*rule{}, states: map[string]*state{}, vals: map[string]sample{}, keys: map[string]string{}, sem: make(chan struct{}, 16)}
+		rules: map[string]*rule{}, byDS: map[string][]*rule{}, states: map[string]*state{}, vals: map[string]sample{}, keys: map[string]string{}, sem: make(chan struct{}, 16), runs: map[string]map[*run]struct{}{}}
 }
 
 // Start loads the rules and runs the ticker.
@@ -167,8 +230,24 @@ func (e *Engine) reload(ctx context.Context) {
 			delete(e.states, id)
 		}
 	}
+	// actions still waiting for a rule that is gone or has a new version are cancelled
+	var gone []string
+	keep := map[string]int{}
+	for id := range e.runs {
+		if r, ok := loaded[id]; ok {
+			keep[id] = r.Version
+		}
+		gone = append(gone, id)
+	}
 	e.rules, e.byDS, e.loadedAt = loaded, byDS, time.Now()
 	e.mu.Unlock()
+	for _, id := range gone {
+		if v, ok := keep[id]; ok {
+			e.cancelRuns(id, v)
+		} else {
+			e.cancelRuns(id, 0)
+		}
+	}
 	// A rule that just appeared (created, approved, enabled, new version, server start) is evaluated at once so a
 	// condition that already holds is reported without waiting for the next observation.
 	now := time.Now()
@@ -513,12 +592,42 @@ func (e *Engine) fire(ctx context.Context, r *rule, event string, vals map[strin
 		finish(results)
 		return
 	}
+	// The run is registered before it waits for a free slot, so that retiring the rule (disable, change, revoke) can
+	// cancel it: a waiting action then never runs (audit, phase 13).
+	bctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	x := &run{version: r.Version, cancel: cancel, done: make(chan struct{})}
+	e.mu.Lock()
+	if e.runs[r.ID] == nil {
+		e.runs[r.ID] = map[*run]struct{}{}
+	}
+	e.runs[r.ID][x] = struct{}{}
+	e.mu.Unlock()
 	go func() {
-		e.sem <- struct{}{}
-		defer func() { <-e.sem }()
-		bctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+		defer func() {
+			cancel()
+			e.mu.Lock()
+			delete(e.runs[r.ID], x)
+			if len(e.runs[r.ID]) == 0 {
+				delete(e.runs, r.ID)
+			}
+			e.mu.Unlock()
+			close(x.done)
+		}()
+		got := false
+		select {
+		case e.sem <- struct{}{}:
+			got = true
+		case <-bctx.Done():
+		}
+		if got {
+			defer func() { <-e.sem }()
+		}
 		for _, a := range async {
+			if why := e.stale(bctx, r); why != "" {
+				results = append(results, map[string]any{"type": a.Type, "status": "cancelled", "detail": why})
+				e.log.Warn("rule action cancelled", "security", a.Type == "command", "rule", r.Name, "version", r.Version, "action", a.Type)
+				continue
+			}
 			results = append(results, e.runAction(bctx, r, a, event, vals))
 		}
 		finish(results)
@@ -609,7 +718,11 @@ func (e *Engine) runAction(ctx context.Context, r *rule, a actionC, event string
 			}
 			args, _ = json.Marshal(map[string]any{"key": a.Key, "value": value})
 		}
-		out, err := e.Commander.RunCommand(ctx, CommandRequest{OrgID: r.OrgID, DeviceID: a.DeviceID, Method: a.Method, Args: args, RuleID: r.ID, RuleName: r.Name})
+		// A command that passed the check above is sent and recorded to the end, even when the rule is retired in this
+		// very moment: a half-sent command with no record would be worse. Retiring the rule waits for it.
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer ccancel()
+		out, err := e.Commander.RunCommand(cctx, CommandRequest{OrgID: r.OrgID, DeviceID: a.DeviceID, Method: a.Method, Args: args, RuleID: r.ID, RuleName: r.Name})
 		if err != nil {
 			return fail(err)
 		}
@@ -768,8 +881,29 @@ func (e *Engine) clearAlarms(ctx context.Context, r *rule, vals map[string]float
 // Retire clears the alarms of a rule that is revoked, disabled, rejected or waiting for approval and forgets its
 // state; the rule set is reloaded by the caller through Resync.
 func (e *Engine) Retire(ctx context.Context, ruleID string) {
+	// Nothing of the rule runs after this returns: waiting actions are cancelled, a command already on its way is
+	// awaited. The rule leaves the set first so that no new run starts meanwhile.
 	e.mu.Lock()
-	r := e.rules[ruleID]
+	gone := e.rules[ruleID]
+	if gone != nil {
+		rest := map[string]*rule{}
+		for id, r := range e.rules {
+			if id != ruleID {
+				rest[id] = r
+			}
+		}
+		byDS := map[string][]*rule{}
+		for _, r := range rest {
+			for _, in := range r.c.inputs {
+				byDS[in.DatastreamID] = append(byDS[in.DatastreamID], r)
+			}
+		}
+		e.rules, e.byDS = rest, byDS
+	}
+	e.mu.Unlock()
+	e.waitRuns(e.cancelRuns(ruleID, 0), ruleID)
+	e.mu.Lock()
+	r := gone
 	delete(e.states, ruleID)
 	e.mu.Unlock()
 	if r == nil {
